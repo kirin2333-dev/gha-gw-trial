@@ -20,7 +20,7 @@ jobs:
         run: |
           set -x
           PORT=8080 node server.js > proxy.log 2>&1 &
-          sleep 2; curl -s http://127.0.0.1:8080/healthz; echo
+          sleep 3; curl -s --retry 5 --retry-delay 2 http://127.0.0.1:8080/healthz || cat proxy.log; echo
           # pinggy TCP tunnel (raw TCP, CONNECT-friendly, free ~60min)
           ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -p 443 -R0:127.0.0.1:8080 tcp@a.pinggy.io > pinggy.log 2>&1 &
           # serveo TCP tunnel as backup
