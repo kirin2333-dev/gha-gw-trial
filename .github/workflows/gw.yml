@@ -9,6 +9,8 @@ jobs:
   gw:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: start proxy + tunnels
@@ -31,6 +33,10 @@ jobs:
           echo "=== bore.log ==="; cat bore.log || true
           echo "=== cf.log ==="; grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true
           echo "=== egress ip ==="; curl -s https://api.ipify.org; echo
+          { echo "bore:"; cat bore.log; echo "cf:"; grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1; echo "egress:"; curl -s https://api.ipify.org; echo; date -u +%FT%TZ; } > endpoint.txt
+          cat endpoint.txt
+          git config user.name gw-bot; git config user.email gw-bot@users.noreply.github.com
+          git add endpoint.txt && git commit -qm "endpoint $(date -u +%H%M%S)" && git push origin HEAD:main || echo "push failed"
       - name: keep alive
         run: |
           mins="${{ inputs.minutes }}"
