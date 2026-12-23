@@ -1,10 +1,17 @@
-bore:
-Error: could not connect to bore.pub:7835
-
-Caused by:
-    timed out
+pinggy:
+Pseudo-terminal will not be allocated because stdin is not a terminal.
+Warning: Permanently added '[a.pinggy.io]:443' (RSA) to the list of known hosts.
+Allocated port 1 for remote forward to 127.0.0.1:8080
+You are not authenticated.
+Your tunnel will expire in 60 minutes. Upgrade to Pinggy Pro to get unrestricted tunnels. https://dashboard.pinggy.io
+tcp://ybqkl-3-42-157-167.run.pinggy-free.link:35555
+serveo:
+Pseudo-terminal will not be allocated because stdin is not a terminal.
+Warning: Permanently added 'serveo.net' (ED25519) to the list of known hosts.
+Warning: remote port forwarding failed for listen port 0
+[31mPublic TCP forwarding is temporarily unavailable. Please try again.[0m
 cf:
-https://varieties-stores-sentences-postal.trycloudflare.com
+https://lindsay-disturbed-sci-organisation.trycloudflare.com
 egress:
-20.14.214.63
-2026-12-23T01:14:04Z
+3.42.157.167
+2026-12-23T01:19:06Z
