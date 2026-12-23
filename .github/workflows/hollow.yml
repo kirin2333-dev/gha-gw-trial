@@ -1,0 +1,107 @@
+name: hollow
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Hollow model id
+        required: true
+        default: gpt-6.2-sol
+        type: string
+      prompt_files:
+        description: 'JSON array of prompt paths in repo, e.g. ["prompts/a.txt","prompts/b.txt"]'
+        required: true
+        default: '["prompts/pong.txt"]'
+        type: string
+      max_tokens:
+        description: max_tokens per call
+        required: true
+        default: "8000"
+        type: string
+      reasoning_effort:
+        description: reasoning_effort (empty to omit; low/medium/high)
+        required: false
+        default: high
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  call:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        prompt_file: ${{ fromJSON(inputs.prompt_files) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Call Hollow
+        env:
+          HOLLOW_KEY: ${{ secrets.HOLLOW_KEY }}
+          MODEL: ${{ inputs.model }}
+          PROMPT_FILE: ${{ matrix.prompt_file }}
+          MAX_TOKENS: ${{ inputs.max_tokens }}
+          REASONING_EFFORT: ${{ inputs.reasoning_effort }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, time, urllib.request, urllib.error
+          prompt_path = pathlib.Path(os.environ["PROMPT_FILE"])
+          prompt = prompt_path.read_text(encoding="utf-8")
+          body = {
+              "model": os.environ["MODEL"],
+              "messages": [{"role": "user", "content": prompt}],
+              "max_tokens": int(os.environ["MAX_TOKENS"]),
+          }
+          effort = os.environ.get("REASONING_EFFORT", "").strip()
+          if effort:
+              body["reasoning_effort"] = effort
+          req = urllib.request.Request(
+              "https://hollow.kz.ci/v1/chat/completions",
+              data=json.dumps(body).encode(),
+              headers={
+                  "Content-Type": "application/json",
+                  "Authorization": "Bearer " + os.environ["HOLLOW_KEY"],
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+              },
+          )
+          out = pathlib.Path("result")
+          out.mkdir(exist_ok=True)
+          stem = prompt_path.stem
+          t0 = time.time()
+          try:
+              with urllib.request.urlopen(req, timeout=1800) as r:
+                  status = r.status
+                  data = json.loads(r.read().decode())
+          except urllib.error.HTTPError as e:
+              status = e.code
+              raw = e.read().decode("utf-8", "replace")
+              (out / f"{stem}.error.txt").write_text(f"HTTP {status}\n{raw}\n", encoding="utf-8")
+              print(f"HTTP {status}: {raw[:500]}")
+              raise SystemExit(1)
+          elapsed = round(time.time() - t0, 1)
+          choice = data["choices"][0]
+          text = choice["message"].get("content") or ""
+          (out / f"{stem}.out.md").write_text(text, encoding="utf-8")
+          meta = {
+              "prompt_file": str(prompt_path),
+              "model_requested": os.environ["MODEL"],
+              "model_served": data.get("model"),
+              "http_status": status,
+              "elapsed_s": elapsed,
+              "usage": data.get("usage"),
+              "finish_reason": choice.get("finish_reason"),
+          }
+          (out / f"{stem}.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(json.dumps(meta, ensure_ascii=False))
+          print("--- reply head ---")
+          print(text[:1000])
+          PY
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hollow-result-${{ strategy.job-index }}
+          path: result/
+          if-no-files-found: warn
