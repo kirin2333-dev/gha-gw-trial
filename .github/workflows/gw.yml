@@ -1,0 +1,38 @@
+name: gw
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: keep-alive minutes
+        default: '55'
+jobs:
+  gw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: start proxy + tunnels
+        env:
+          GW_USER: ${{ secrets.GW_USER }}
+          GW_PASS: ${{ secrets.GW_PASS }}
+        run: |
+          set -x
+          PORT=8080 node server.js > proxy.log 2>&1 &
+          sleep 2; curl -s http://127.0.0.1:8080/healthz; echo
+          # bore TCP tunnel (raw TCP, CONNECT-friendly)
+          curl -sL https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz -o bore.tgz
+          tar xzf bore.tgz
+          ./bore local 8080 --to bore.pub > bore.log 2>&1 &
+          # cloudflared quick tunnel (HTTP)
+          curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+          chmod +x cloudflared
+          ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > cf.log 2>&1 &
+          sleep 12
+          echo "=== bore.log ==="; cat bore.log || true
+          echo "=== cf.log ==="; grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true
+          echo "=== egress ip ==="; curl -s https://api.ipify.org; echo
+      - name: keep alive
+        run: |
+          mins="${{ inputs.minutes }}"
+          echo "keeping alive ${mins} min"
+          for i in $(seq 1 "$mins"); do sleep 60; echo "alive $i/$mins $(date -u +%H:%M:%S)"; tail -n 2 bore.log cf.log 2>/dev/null | head -5; done
