@@ -1,0 +1,267 @@
+You are a Go patch writer for the public repo paily-on-nas. Output ONLY a unified diff (git apply format, paths a/<path> b/<path>), no prose, no markdown fences. Minimal changes, match existing style/comments (audit tags R16/C-03, R16/C-04).
+
+Fix two identity-hash bugs:
+
+C-03: In Hash (third_party/paily-fetch/node/hasher.go), the ECH part includes the config digest even when ECH is explicitly disabled, so ech-opts {enable:false, config:"AQID"} hashes differently from {enable:false} and from other disabled configs. Fix ONLY in Hash: include the config digest only when ech.Enabled is true; all disabled forms become "false:". Do NOT change ExplicitECH's returned Config (downstream generators rely on it).
+
+C-04: (a) security:"reality" with tls:false and no reality-opts currently yields security component "" while security:"reality" without tls key yields "tls". Make rawSec=="reality" pin security to "tls" regardless of tls:false (same spirit as existing hasRealityOpts pin; rawSec is already lower-cased/trimmed). (b) In ExplicitECH (third_party/paily-fetch/node/ech.go), the reality check uses exact clash["security"]=="reality"; normalize with strings.ToLower(strings.TrimSpace(...)) on the string value so "Reality"/" reality " behave like "reality" (ECH suppressed). Non-string security must not match.
+
+Also add regression tests in a NEW file third_party/paily-fetch/node/hasher_r16_test.go (package node; helpers cloneNodeMap and mustDifferentHash already exist in hasher_regression_test.go, do not redefine):
+- disabled ECH with config == disabled without config == disabled with different config; disabled != enabled with same config; disabled != no ECH key.
+- security:"reality"+tls:false == security:"reality" alone (same other fields, no reality-opts); and != plain tls:false without security.
+- security:"Reality" (and a whitespace variant) with explicit ech-opts enable:true config == security:"reality" with same ech-opts (ECH suppressed both), no reality-opts.
+
+Source third_party/paily-fetch/node/ech.go:
+1: package node
+2: 
+3: import (
+4: 	"encoding/base64"
+5: 	"encoding/pem"
+6: 	"strings"
+7: )
+8: 
+9: // ECHOptions describes the explicit client ECH settings carried by a Clash map.
+10: // An enabled option without Config requests the client's DNS-based lookup.
+11: type ECHOptions struct {
+12: 	Enabled bool
+13: 	Config  []byte
+14: }
+15: 
+16: // ExplicitECH reads source-supplied or caller-attached ECH; it never looks up
+17: // DNS. Native ech-opts takes precedence over the legacy top-level ech string.
+18: func ExplicitECH(clash map[string]any) (ECHOptions, bool) {
+19: 	if hasRealityOpts(clash) || clash["security"] == "reality" {
+20: 		return ECHOptions{}, false
+21: 	}
+22: 	if raw, present := clash["ech-opts"]; present && raw != nil {
+23: 		opts, ok := raw.(map[string]any)
+24: 		if !ok {
+25: 			return ECHOptions{}, false
+26: 		}
+27: 		// Native options without enable do not explicitly disable ECH.
+28: 		// Only a present enable key overrides legacy input, even if malformed.
+29: 		if rawEnabled, present := opts["enable"]; present {
+30: 			enabled, ok := rawEnabled.(bool)
+31: 			if !ok {
+32: 				return ECHOptions{}, false
+33: 			}
+34: 			rawConfig := opts["config"]
+35: 			config, isString := rawConfig.(string)
+36: 			if pinned, ok := pinnedECH(config); ok {
+37: 				pinned.Enabled = enabled
+38: 				return pinned, true
+39: 			}
+40: 			// Malformed pinned input never becomes an enabled DNS lookup.
+41: 			return ECHOptions{Enabled: enabled}, !enabled || rawConfig == nil || (isString && config == "")
+42: 		}
+43: 	}
+44: 	if config, ok := clash["ech"].(string); ok {
+45: 		return pinnedECH(config)
+46: 	}
+47: 	return ECHOptions{}, false
+48: }
+49: 
+50: func hasRealityOpts(clash map[string]any) bool {
+51: 	raw, present := clash["reality-opts"]
+52: 	if !present || raw == nil {
+53: 		return false
+54: 	}
+55: 	switch value := raw.(type) {
+56: 	case map[string]any:
+57: 		return len(value) > 0
+58: 	case string:
+59: 		return strings.TrimSpace(value) != ""
+60: 	default:
+61: 		return true
+62: 	}
+63: }
+64: 
+65: func pinnedECH(config string) (ECHOptions, bool) {
+66: 	config = strings.TrimSpace(config)
+67: 	if strings.HasPrefix(config, "-----BEGIN ECH CONFIGS-----") {
+68: 		// Older sing-box importers joined the PEM lines with commas.
+69: 		block, rest := pem.Decode([]byte(strings.ReplaceAll(config, ",", "\n")))
+70: 		if block != nil && block.Type == "ECH CONFIGS" && len(block.Bytes) > 0 && len(strings.TrimSpace(string(rest))) == 0 {
+71: 			return ECHOptions{Enabled: true, Config: block.Bytes}, true
+72: 		}
+73: 		return ECHOptions{}, false
+74: 	}
+75: 	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+76: 		if decoded, err := encoding.Strict().DecodeString(config); err == nil && len(decoded) > 0 {
+77: 			return ECHOptions{Enabled: true, Config: decoded}, true
+78: 		}
+79: 	}
+80: 	return ECHOptions{}, false
+81: }
+
+Source third_party/paily-fetch/node/hasher.go lines 1-170:
+1: package node
+2: 
+3: import (
+4: 	"crypto/sha256"
+5: 	"encoding/hex"
+6: 	"encoding/json"
+7: 	"net"
+8: 	"net/url"
+9: 	"sort"
+10: 	"strconv"
+11: 	"strings"
+12: )
+13: 
+14: // Hash returns a stable, content-based identifier for a proxy node.
+15: //
+16: // The hash encodes the tuple (type, server, port, auth-credential) where
+17: // auth-credential is the primary secret field for the protocol:
+18: //   - vmess / vless       → uuid
+19: //   - trojan / anytls / hysteria / hysteria2 / tuic (password variant) → password
+20: //   - tuic (uuid variant) → uuid
+21: //   - ss / ssr            → password
+22: //   - wireguard           → private-key
+23: //   - socks5 / http       → username:password
+24: //   - mieru               → username:password
+25: //   - sudoku              → key
+26: //   - snell               → psk
+27: //   - (other)             → empty string
+28: //
+29: // The digest is the first 16 hex bytes of SHA-256(canonical) — 32 hex chars.
+30: // If the clash map is missing "type", "server", or "port" the function returns
+31: // an empty string (rather than panicking) so callers can treat it as unknown.
+32: func Hash(clash map[string]any) string {
+33: 	ptype, _ := clash["type"].(string)
+34: 	ptype = strings.ToLower(strings.TrimSpace(ptype))
+35: 	ptype = NormalizeProtocol(ptype)
+36: 	server := normalizeIdentityServer(clashString(clash, "server"))
+37: 	port := ClashPort(clash)
+38: 	if ptype == "" || server == "" || port == 0 {
+39: 		return ""
+40: 	}
+41: 
+42: 	network := strings.ToLower(strings.TrimSpace(clashString(clash, "network")))
+43: 	if network == "" {
+44: 		network = "tcp"
+45: 	}
+46: 	rawSec := strings.ToLower(strings.TrimSpace(clashString(clash, "security")))
+47: 	security := ""
+48: 	if v, ok := clash["tls"].(bool); ok {
+49: 		// tls bool takes precedence over the security string (R14/C-06).
+50: 		if v {
+51: 			security = "tls"
+52: 		}
+53: 	} else {
+54: 		switch rawSec {
+55: 		case "", "false", "auto", "none":
+56: 			security = ""
+57: 		case "true", "tls":
+58: 			security = "tls"
+59: 		case "reality":
+60: 			security = "tls"
+61: 		default:
+62: 			if ptype != "vmess" {
+63: 				security = rawSec
+64: 			}
+65: 		}
+66: 	}
+67: 	// Reality options build a TLS layer downstream even when tls is
+68: 	// false or omitted, so they pin the transport security (R15/C-03).
+69: 	if hasRealityOpts(clash) {
+70: 		security = "tls"
+71: 	}
+72: 	ws, _ := clash["ws-opts"].(map[string]any)
+73: 	reality, _ := clash["reality-opts"].(map[string]any)
+74: 	grpc, _ := clash["grpc-opts"].(map[string]any)
+75: 	xhttp, _ := clash["xhttp-opts"].(map[string]any)
+76: 	h2, _ := clash["h2-opts"].(map[string]any)
+77: 	http, _ := clash["http-opts"].(map[string]any)
+78: 	// Default-valued protocol fields normalize to empty so a feed that
+79: 	// spells the default out dedupes with one that omits it.
+80: 	cipher := strings.ToLower(strings.TrimSpace(clashString(clash, "cipher")))
+81: 	if ptype == "vmess" && cipher == "auto" {
+82: 		cipher = ""
+83: 	}
+84: 	// vmess-security is vmess-only and must not duplicate raw security for
+85: 	// other protocols (R14/C-06).
+86: 	vmessSecurity := ""
+87: 	// Transport-security spellings are already normalized into the
+88: 	// security part above; copying them raw here would re-split
+89: 	// equivalent vmess nodes (R14 cross-review).
+90: 	if ptype == "vmess" && rawSec != "auto" && rawSec != "true" && rawSec != "false" && rawSec != "tls" && rawSec != "reality" {
+91: 		vmessSecurity = rawSec
+92: 	}
+93: 	alterID := clashScalar(clash, "alterId")
+94: 	if alterID == "0" {
+95: 		alterID = ""
+96: 	}
+97: 	encryption := strings.ToLower(strings.TrimSpace(clashString(clash, "encryption")))
+98: 	if encryption == "none" {
+99: 		encryption = ""
+100: 	}
+101: 	echPart := ""
+102: 	if ech, ok := ExplicitECH(clash); ok {
+103: 		digest := ""
+104: 		if len(ech.Config) > 0 {
+105: 			sum := sha256.Sum256(ech.Config)
+106: 			digest = hex.EncodeToString(sum[:])
+107: 		}
+108: 		echPart = strconv.FormatBool(ech.Enabled) + ":" + digest
+109: 	} else if rawSec != "reality" && !hasRealityOpts(clash) &&
+110: 		(clash["ech"] != nil || clash["ech-opts"] != nil) {
+111: 		// Malformed or empty explicit ECH still blocks distribution's
+112: 		// ECH-proof attachment, unlike an absent key (R15/C-04).
+113: 		echPart = "present"
+114: 	}
+115: 	parts := []string{
+116: 		"type:" + ptype,
+117: 		"server:" + hashIdentityServer(server),
+118: 		"port:" + strconv.Itoa(port),
+119: 		"auth:" + authIdentity(ptype, clash),
+120: 		"network:" + network,
+121: 		"security:" + security,
+122: 		"ws-path:" + clashString(ws, "path"),
+123: 		"ws-host:" + headerHost(ws["headers"]),
+124: 		"sni:" + strings.ToLower(strings.TrimSpace(clashString(clash, "sni"))),
+125: 		"servername:" + strings.ToLower(strings.TrimSpace(clashString(clash, "servername"))),
+126: 		"reality-public-key:" + clashString(reality, "public-key"),
+127: 		"reality-short-id:" + strings.ToLower(strings.TrimSpace(clashString(reality, "short-id"))),
+128: 		"ech:" + echPart,
+129: 		"flow:" + clashString(clash, "flow"),
+130: 		"grpc-service-name:" + clashString(grpc, "grpc-service-name"),
+131: 		"xhttp-path:" + clashString(xhttp, "path"),
+132: 		"xhttp-host:" + joinedHostList(xhttp["host"]),
+133: 		"h2-path:" + clashString(h2, "path"),
+134: 		"h2-host:" + joinedHostList(h2["host"]),
+135: 		"http-path:" + joinedStringList(http["path"]),
+136: 		"http-host:" + headerHostList(http["headers"]),
+137: 		"http-method:" + strings.ToUpper(clashString(http, "method")),
+138: 		"cipher:" + cipher,
+139: 		"protocol:" + clashString(clash, "protocol"),
+140: 		"obfs:" + clashString(clash, "obfs"),
+141: 		"obfs-password:" + NormalizeCredential(credentialString(clash, "obfs-password")),
+142: 		"vmess-security:" + vmessSecurity,
+143: 		"alter-id:" + alterID,
+144: 		"vless-encryption:" + encryption,
+145: 		"wireguard-public-key:" + clashString(clash, "public-key"),
+146: 	}
+147: 	// Length-prefix every part: bare separators let a value containing the
+148: 	// separator shift field boundaries and alias another node (R13/C-05).
+149: 	var cb strings.Builder
+150: 	for _, part := range parts {
+151: 		cb.WriteString(strconv.Itoa(len(part)))
+152: 		cb.WriteByte(':')
+153: 		cb.WriteString(part)
+154: 	}
+155: 	canonical := cb.String()
+156: 	sum := sha256.Sum256([]byte(canonical))
+157: 	return hex.EncodeToString(sum[:16])
+158: }
+159: 
+160: // identityCanonicalKeys maps lower-cased top-level keys to their canonical
+161: // spelling.
+162: var identityCanonicalKeys = map[string]string{
+163: 	"server": "server", "type": "type", "port": "port", "name": "name",
+164: 	"uuid": "uuid", "password": "password", "username": "username",
+165: 	"private-key": "private-key", "key": "key", "psk": "psk",
+166: 	"cipher": "cipher", "alterid": "alterId", "protocol": "protocol",
+167: 	"obfs": "obfs", "obfs-password": "obfs-password",
+168: 	"encryption": "encryption", "public-key": "public-key",
+169: 	"sni": "sni", "servername": "servername", "network": "network",
+170: 	"security": "security", "flow": "flow", "tls": "tls",
